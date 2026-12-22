@@ -3708,7 +3708,7 @@ mod tests {
                 "{}",
             ));
         }
-        let (panel_origin, server) = mock_api(responses).await;
+        let (panel_origin, server, requests) = mock_api_recording(responses).await;
         let artifact_dir = std::env::temp_dir().join(format!(
             "butler-allocation-extension-errors-{}",
             rand::random::<u64>()
@@ -3719,13 +3719,26 @@ mod tests {
             ArtifactCapture::Screenshots,
         );
         provider.allocation_wait_timeout = Duration::ZERO;
-        provider.allocation_max_wait_timeout = Duration::from_millis(500);
-        let started_at = Instant::now();
+        provider.allocation_max_wait_timeout = Duration::from_secs(30);
 
-        let failure = provider.start_inner("run-id", None).await.unwrap_err();
+        // The error limit must end the wait before the allocation deadline.
+        // Count actual polls instead of timing loopback I/O and artifact writes.
+        let failure = timeout(
+            Duration::from_secs(10),
+            provider.start_inner("run-id", None),
+        )
+        .await
+        .expect("poll errors should stop the extended wait early")
+        .unwrap_err();
 
         assert_eq!(failure.error_class, "ProviderAllocationTimeout");
-        assert!(started_at.elapsed() < Duration::from_millis(200));
+        let polls = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("/sleep-status "))
+            .count();
+        assert_eq!(polls, 1 + ALLOCATION_EXTENSION_ERROR_LIMIT);
         let artifact = std::fs::read_to_string(
             failure
                 .detail_artifact_path
@@ -3733,8 +3746,10 @@ mod tests {
                 .expect("failure artifact"),
         )
         .unwrap();
-        assert!(artifact.contains(r#""transport_category": "server_error""#));
-        assert!(artifact.contains(r#""attempt_count": 4"#));
+        let artifact: serde_json::Value = serde_json::from_str(&artifact).unwrap();
+        assert_eq!(artifact["transport_category"], "server_error");
+        assert_eq!(artifact["attempt_count"], polls);
+        assert_eq!(artifact["power_request_attempted"], false);
         server.await.unwrap();
         std::fs::remove_dir_all(artifact_dir).unwrap();
     }
